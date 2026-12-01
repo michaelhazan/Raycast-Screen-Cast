@@ -43,6 +43,7 @@ let stage = "connect";
 let streaming = false;
 let stopping = false;
 let client, session, udp, encoder, srTimer, pacer, tuner, frameWatchdog;
+let launching = null; // the receiver relaunch in progress, if any (see restartStreams)
 
 function shutdown(code, reason) {
   if (stopping) return;
@@ -57,8 +58,17 @@ function shutdown(code, reason) {
   } catch {
     // already gone
   }
+  // A relaunch in progress (restartStreams) may still open a new receiver session: wait for it (briefly) and stop that.
+  const settled = launching
+    ? Promise.race([launching.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 1000))])
+    : Promise.resolve();
+  settled.then((launched) => finishShutdown(code, launched ?? session));
+}
+
+function finishShutdown(code, lastSession) {
   try {
-    if (session) client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: session.sessionId, requestId: 1e6 });
+    if (lastSession)
+      client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: lastSession.sessionId, requestId: 1e6 });
   } catch {
     // connection already gone
   }
@@ -905,6 +915,8 @@ async function negotiate() {
   const chosen = accepted.find((s) => s.type === "video_source");
   if (!chosen) throw new Error("Device accepted no video stream");
   if (!accepted.some((s) => s.type === "audio_source")) {
+    // Declined after a relaunch: the helper is still silencing the Mac for a stream that's now gone.
+    if (audio && encoder) encoder.playOnMac();
     audio = null;
     streams = [video];
   }
@@ -935,7 +947,10 @@ async function restartStreams(why) {
   try {
     client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: session.sessionId, requestId: 5e5 + restarts });
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    session = await client.launch(MIRRORING_RECEIVER);
+    if (stopping) return;
+    launching = client.launch(MIRRORING_RECEIVER);
+    session = await launching;
+    if (stopping) return; // shutdown stops this session
     await negotiate();
     setStatus({ state: "streaming", codec: cfg.codec, castSessionId: session.sessionId, targetDelayMs });
     keyFrameRequestedAt = performance.now();
@@ -944,6 +959,7 @@ async function restartStreams(why) {
     fail(e);
   } finally {
     restarting = false;
+    launching = null;
   }
 }
 
