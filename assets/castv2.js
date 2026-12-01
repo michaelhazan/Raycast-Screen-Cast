@@ -16,6 +16,7 @@ const SENDER = "sender-0";
 const MAX_MESSAGE = 64 * 1024; // Cast messages are capped at 64 KiB; anything larger is a broken or hostile peer
 const DEFAULT_MEDIA_RECEIVER = "CC1AD845";
 const MIRRORING_RECEIVER = "0F5096E8"; // the receiver Chrome uses for tab/screen mirroring
+const LAUNCH_TIMEOUT_MS = 30000; // how long a receiver app may take to start
 
 function varint(n) {
   const out = [];
@@ -222,7 +223,7 @@ class CastClient {
   }
 
   /** Launch a receiver app (or reuse it if already running); returns { appId, sessionId, transportId }. */
-  async launch(appId, timeoutMs = 30000) {
+  async launch(appId, timeoutMs = LAUNCH_TIMEOUT_MS) {
     const find = (status) => status?.applications?.find((a) => a.appId === appId);
     let app = find(await this.getStatus());
     if (!app) {
@@ -264,4 +265,4 @@ class CastClient {
   }
 }
 
-module.exports = { CastClient, NS, DEFAULT_MEDIA_RECEIVER, MIRRORING_RECEIVER, encode, decode };
+module.exports = { CastClient, NS, DEFAULT_MEDIA_RECEIVER, MIRRORING_RECEIVER, LAUNCH_TIMEOUT_MS, encode, decode };

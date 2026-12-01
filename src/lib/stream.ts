@@ -21,13 +21,17 @@ function removeLegacyFiles() {
   fs.rmSync(path.join(environment.supportPath, "mirror-status.json"), { force: true });
 }
 
-function latestMirrorSession(session: string): Playback {
+function readMirrorStatus(session: string): { castSessionId?: string; relaunchUntil?: number } {
   try {
-    const { castSessionId } = JSON.parse(fs.readFileSync(mirrorStatus(session), "utf8"));
-    return castSessionId ? { castSessionId } : {};
+    return JSON.parse(fs.readFileSync(mirrorStatus(session), "utf8"));
   } catch {
     return {};
   }
+}
+
+function latestMirrorSession(session: string): Playback {
+  const { castSessionId } = readMirrorStatus(session);
+  return castSessionId ? { castSessionId } : {};
 }
 
 /** Delete a cast's temporary files (captured screen contents and status). */
@@ -133,7 +137,13 @@ async function killOwned(pid: number, session: string | undefined) {
     } catch {
       return; // already gone
     }
-    for (let waited = 0; waited < 1500 && isAlive(pid); waited += 100) await sleep(100);
+    // Normally it's gone within 1.5 s. While it's relaunching the receiver app, it first waits for that launch to
+    // finish so it can stop the new session too: its status says until when at the latest.
+    for (let waited = 0; isAlive(pid); waited += 100) {
+      const relaunchUntil = (session && readMirrorStatus(session).relaunchUntil) || 0;
+      if (waited >= 1500 && Date.now() > relaunchUntil + 500) break;
+      await sleep(100);
+    }
   }
   killTree(pid); // whatever is left of it
 }
@@ -496,9 +506,10 @@ export async function stopCast(): Promise<ActiveCast | undefined> {
 }
 
 async function cleanUp(active: ActiveCast): Promise<void> {
-  // mirror.js may have relaunched the receiver app since the cast started; its status names the current one.
-  const playback = { ...active.playback, ...latestMirrorSession(active.session) };
   await killOwned(active.pid, active.session);
+  // mirror.js may have relaunched the receiver app since the cast started; its status names the current one. Read it
+  // once the worker has stopped, so it can't change afterwards.
+  const playback = { ...active.playback, ...latestMirrorSession(active.session) };
   try {
     await adapterFor(active.device.protocol ?? "googlecast").stop(active.device, playback);
   } catch {

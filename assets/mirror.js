@@ -13,7 +13,7 @@ const dgram = require("dgram");
 const fs = require("fs");
 const { spawn } = require("child_process");
 const { performance } = require("perf_hooks");
-const { CastClient, NS, MIRRORING_RECEIVER } = require("./castv2.js");
+const { CastClient, NS, MIRRORING_RECEIVER, LAUNCH_TIMEOUT_MS } = require("./castv2.js");
 
 const cfg = JSON.parse(process.argv[2]);
 const log = (line) => fs.appendFileSync(cfg.castLog, `${new Date().toISOString()} [mirror] ${line}\n`);
@@ -58,20 +58,26 @@ function shutdown(code, reason) {
   } catch {
     // already gone
   }
-  // A relaunch in progress (restartStreams) may still open a new receiver session: wait for it (briefly) and stop that.
-  const settled = launching
-    ? Promise.race([launching.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 1000))])
-    : Promise.resolve();
-  settled.then((launched) => finishShutdown(code, launched ?? session));
+  // A relaunch in progress (restartStreams) will still open a new receiver session: wait for it and stop that one
+  // too. The launch times out on its own (LAUNCH_TIMEOUT_MS); the extension waits for us until then (the status file
+  // says until when; see killOwned in src/lib/stream.ts).
+  const settled = launching ? launching.catch(() => undefined) : Promise.resolve();
+  settled.then((launched) => {
+    if (launched && launched.sessionId !== session?.sessionId) stopSession(launched);
+    finishShutdown(code, session);
+  });
 }
 
-function finishShutdown(code, lastSession) {
+function stopSession(s) {
   try {
-    if (lastSession)
-      client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: lastSession.sessionId, requestId: 1e6 });
+    client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: s.sessionId, requestId: 1e6 + 1 });
   } catch {
     // connection already gone
   }
+}
+
+function finishShutdown(code, lastSession) {
+  if (lastSession) stopSession(lastSession);
   setTimeout(() => {
     client?.close();
     try {
@@ -948,11 +954,20 @@ async function restartStreams(why) {
     client.send("receiver-0", NS.receiver, { type: "STOP", sessionId: session.sessionId, requestId: 5e5 + restarts });
     await new Promise((resolve) => setTimeout(resolve, 1000));
     if (stopping) return;
+    // Tell the extension a launch is in flight, so Stop Casting waits for us to stop the session it opens.
+    setStatus({
+      state: "streaming",
+      codec: cfg.codec,
+      castSessionId: session.sessionId,
+      targetDelayMs,
+      relaunchUntil: Date.now() + LAUNCH_TIMEOUT_MS,
+    });
     launching = client.launch(MIRRORING_RECEIVER);
-    session = await launching;
-    if (stopping) return; // shutdown stops this session
-    await negotiate();
+    const launched = await launching;
+    if (stopping) return; // shutdown stops it
+    session = launched;
     setStatus({ state: "streaming", codec: cfg.codec, castSessionId: session.sessionId, targetDelayMs });
+    await negotiate();
     keyFrameRequestedAt = performance.now();
     encoder.requestKeyFrame();
   } catch (e) {
