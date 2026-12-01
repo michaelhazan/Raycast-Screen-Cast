@@ -89,20 +89,46 @@ class CastClient {
     this.closeListeners = [];
   }
 
-  connect(host, port = 8009, timeoutMs = 8000) {
+  /**
+   * Connects, retrying until `totalMs` has passed: a device in Wi-Fi power save can ignore the first attempts and only
+   * wake after a few seconds of traffic.
+   */
+  async connect(host, port = 8009, totalMs = 20000) {
+    const deadline = Date.now() + totalMs;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.connectOnce(host, port, Math.min(6000, deadline - Date.now()));
+      } catch (e) {
+        if (Date.now() + 1000 >= deadline) throw e;
+        this.log?.(`connect attempt ${attempt} failed (${e.message}), retrying`);
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+  }
+
+  connectOnce(host, port, timeoutMs) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`Timed out connecting to ${host}:${port}`)), timeoutMs);
+      let connected = false;
       const socket = tls.connect({ host, port, rejectUnauthorized: false }, () => {
+        connected = true;
         clearTimeout(timer);
         this.log?.(`connected to ${host}:${port}`);
         this.send("receiver-0", NS.connection, { type: "CONNECT" });
         this.heartbeat = setInterval(() => this.send("receiver-0", NS.heartbeat, { type: "PING" }), 5000);
         resolve();
       });
-      socket.on("error", (e) => {
+      // A failed attempt is discarded quietly: no close listeners, no late connection.
+      const fail = (e) => {
         clearTimeout(timer);
-        this.log?.(`socket error: ${e.message}`);
+        socket.removeAllListeners();
+        socket.on("error", () => {});
+        socket.destroy();
         reject(e);
+      };
+      const timer = setTimeout(() => fail(new Error(`Timed out connecting to ${host}:${port}`)), timeoutMs);
+      socket.on("error", (e) => {
+        this.log?.(`socket error: ${e.message}`);
+        if (!connected) fail(e);
       });
       socket.on("close", () => {
         this.log?.("socket closed");
